@@ -1,5 +1,7 @@
 -- DogServer (Script)
--- Adopting, the dog following you, care stats, tricks, fetch, walking coins and the shop.
+-- The first-person core: every player gets their own room with a fixed camera.
+-- The dog lives in the room, wanders on its own, and reacts to the buttons
+-- (Call, Feed, Water, Treat, Ball, Tricks) and to being petted with a drag.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -8,8 +10,9 @@ local TweenService = game:GetService("TweenService")
 local Debris = game:GetService("Debris")
 
 local Config = require(ReplicatedStorage:WaitForChild("DogConfig"))
+local DogBuilder = require(ReplicatedStorage:WaitForChild("DogBuilder"))
 local DogData = require(script.Parent:WaitForChild("DogData"))
-local DogBuilder = require(script.Parent:WaitForChild("DogBuilder"))
+local RoomBuilder = require(script.Parent:WaitForChild("RoomBuilder"))
 
 ---------------------------------------------------------------------------
 -- Remotes (how the client UI talks to the server)
@@ -33,9 +36,15 @@ local dogsFolder = Instance.new("Folder")
 dogsFolder.Name = "Dogs"
 dogsFolder.Parent = workspace
 
-local active = {} -- [Player] = state for their spawned dog
-local lastNameSubmit = {} -- [Player] = os.clock() of last name submission
-local lastAction = {} -- [Player] = os.clock() of last action (spam guard)
+local roomsFolder = Instance.new("Folder")
+roomsFolder.Name = "Rooms"
+roomsFolder.Parent = workspace
+
+local active = {} -- [Player] = state for their dog
+local rooms = {} -- [Player] = { model, info, slot }
+local usedSlots = {}
+local lastNameSubmit = {}
+local lastAction = {}
 
 local spawnDog -- defined below
 
@@ -55,17 +64,11 @@ local function flat(v)
 	return Vector3.new(v.X, 0, v.Z)
 end
 
-local function getHRP(player)
-	local char = player.Character
-	return char and char:FindFirstChild("HumanoidRootPart")
-end
-
 local function dogLabel(state)
-	return (state.displayName and state.displayName ~= "") and state.displayName or "Your dog"
+	return (state.displayName and state.displayName ~= "") and state.displayName or "Your puppy"
 end
 
 -- Text players write that others can see must go through Roblox's filter.
--- Returns the filtered name, or nil if the filter couldn't be reached.
 local function filterName(raw, player)
 	local ok, result = pcall(function()
 		return TextService:FilterStringAsync(raw, player.UserId):GetNonChatStringForBroadcastAsync()
@@ -86,7 +89,6 @@ local function moodOf(dog)
 	return "🙂"
 end
 
--- Pushes the dog's stats to attributes (for the UI) and updates its name tag and speed.
 local function updateStats(state)
 	local profile = DogData.get(state.player)
 	local dog = profile and profile.Dog
@@ -99,7 +101,7 @@ local function updateStats(state)
 	m:SetAttribute("Happiness", math.floor(dog.Happiness + 0.5))
 	local mood = moodOf(dog)
 	m:SetAttribute("Mood", mood)
-	state.humanoid.WalkSpeed = (mood == "😢") and 11 or 18
+	state.humanoid.WalkSpeed = (mood == "😢") and 8 or 14
 
 	local text = ((state.displayName or "") .. " " .. mood):match("^%s*(.-)%s*$")
 	local head = m:FindFirstChild("Head")
@@ -146,48 +148,157 @@ local function poseTarget(state, entry, poseName)
 	elseif poseName == "Tilt" and entry.group == "Head" then
 		local pivot = state.headPivot
 		return pivot * CFrame.Angles(0, 0, math.rad(25)) * pivot:Inverse() * entry.base
+	elseif poseName == "Eat" and entry.group == "Head" then
+		local pivot = state.headPivot
+		return pivot * CFrame.new(0, -0.35 * s, -0.1 * s) * CFrame.Angles(math.rad(-40), 0, 0) * pivot:Inverse() * entry.base
 	end
 	return entry.base
 end
 
 local function setPose(state, poseName, duration)
+	state.pose = poseName
 	for _, entry in ipairs(state.welds) do
 		local goal = { C0 = poseTarget(state, entry, poseName) }
 		TweenService:Create(entry.weld, TweenInfo.new(duration or 0.25, Enum.EasingStyle.Quad), goal):Play()
 	end
 end
 
-local function faceOwner(state)
-	local hrp = getHRP(state.player)
-	if hrp then
-		local pos = state.root.Position
-		state.root.CFrame = CFrame.lookAt(pos, Vector3.new(hrp.Position.X, pos.Y, hrp.Position.Z))
-	end
-end
-
-local function playTrick(state, trickId)
-	if trickId == "Sit" or trickId == "LieDown" then
-		setPose(state, trickId, 0.3)
-		task.wait(1.8)
-		setPose(state, "Normal", 0.3)
-		task.wait(0.3)
-	elseif trickId == "Spin" then
-		state.humanoid.AutoRotate = false
-		for _ = 1, 24 do
-			state.root.CFrame *= CFrame.Angles(0, math.rad(15), 0)
-			task.wait(0.03)
-		end
-		state.humanoid.AutoRotate = true
+local function standUp(state)
+	if state.pose ~= "Normal" then
+		setPose(state, "Normal", 0.2)
 		task.wait(0.2)
-	elseif trickId == "Jump" then
-		state.humanoid.Jump = true
-		task.wait(1.2)
 	end
 end
 
+local function wag(state)
+	local tail = state.tail
+	if not tail or state.wagging then
+		return
+	end
+	state.wagging = true
+	task.spawn(function()
+		local rest = poseTarget(state, tail, state.pose)
+		for i = 1, 6 do
+			local angle = (i % 2 == 0) and 35 or -35
+			TweenService:Create(tail.weld, TweenInfo.new(0.1), { C0 = rest * CFrame.Angles(0, math.rad(angle), 0) }):Play()
+			task.wait(0.1)
+		end
+		TweenService:Create(tail.weld, TweenInfo.new(0.1), { C0 = poseTarget(state, tail, state.pose) }):Play()
+		state.wagging = false
+	end)
+end
+
+local function faceToward(state, point)
+	local pos = state.root.Position
+	if flat(point - pos).Magnitude > 0.1 then
+		state.root.CFrame = CFrame.lookAt(pos, Vector3.new(point.X, pos.Y, point.Z))
+	end
+end
+
+local function faceCamera(state)
+	faceToward(state, state.room.camera.Position)
+end
+
+-- Walks to a spot and waits until the dog gets there (or gives up).
+local function walkTo(state, target, timeout)
+	local goal = Vector3.new(target.X, state.root.Position.Y, target.Z)
+	local started = os.clock()
+	while os.clock() - started < (timeout or 6) and state.model.Parent do
+		state.humanoid:MoveTo(goal)
+		if flat(goal - state.root.Position).Magnitude < 1.5 then
+			break
+		end
+		task.wait(0.1)
+	end
+	if state.model.Parent then
+		state.humanoid:MoveTo(state.root.Position)
+	end
+end
+
+local function randomSpot(room)
+	return Vector3.new(
+		room.minX + math.random() * (room.maxX - room.minX),
+		room.origin.Y,
+		room.minZ + math.random() * (room.maxZ - room.minZ)
+	)
+end
+
+-- Starts an action: stops idling, stands the dog up. Returns false if busy.
+local function begin(state)
+	if state.busy then
+		return false
+	end
+	state.busy = true
+	state.humanoid:MoveTo(state.root.Position)
+	standUp(state)
+	return true
+end
+
+local function finish(state)
+	state.busy = false
+	state.nextIdle = os.clock() + 3 + math.random() * 3
+	updateStats(state)
+end
+
 ---------------------------------------------------------------------------
--- Care
+-- Petting (drag across the dog)
 ---------------------------------------------------------------------------
+
+local function onPet(state, player)
+	if player ~= state.player then
+		return
+	end
+	local now = os.clock()
+	if state.lastPet and now - state.lastPet < 0.35 then
+		return
+	end
+	state.lastPet = now
+	state.petUntil = now + 1.5
+	local profile = DogData.get(player)
+	if not profile or not profile.Dog then
+		return
+	end
+	if not state.busy then
+		state.humanoid:MoveTo(state.root.Position)
+		if state.pose == "LieDown" then
+			setPose(state, "Normal", 0.2)
+		end
+		faceCamera(state)
+	end
+	profile.Dog.Happiness = clamp(profile.Dog.Happiness + 2)
+	if not state.lastHeart or now - state.lastHeart > 1 then
+		state.lastHeart = now
+		bubble(state, "❤️")
+		wag(state)
+	end
+	updateStats(state)
+end
+
+---------------------------------------------------------------------------
+-- Buttons: Call, Feed, Water, Treat
+---------------------------------------------------------------------------
+
+local function call(state, profile)
+	if not begin(state) then
+		return
+	end
+	bubble(state, "❗")
+	walkTo(state, state.room.front, 6)
+	faceCamera(state)
+	setPose(state, "Sit", 0.25)
+	wag(state)
+	profile.Dog.Happiness = clamp(profile.Dog.Happiness + 1)
+	finish(state)
+end
+
+local function eatAt(state, spot, bowl)
+	walkTo(state, spot, 8)
+	faceToward(state, bowl)
+	setPose(state, "Eat", 0.25)
+	task.wait(1.6)
+	setPose(state, "Normal", 0.25)
+	task.wait(0.25)
+end
 
 local function feed(state, profile)
 	local dog = profile.Dog
@@ -199,11 +310,17 @@ local function feed(state, profile)
 		notify(state.player, dogLabel(state) .. " isn't hungry right now.")
 		return
 	end
+	if not begin(state) then
+		return
+	end
 	profile.Food -= 1
+	DogData.sync(state.player)
+	eatAt(state, state.room.foodSpot, state.room.foodBowl)
 	dog.Hunger = clamp(dog.Hunger + 35)
 	dog.Happiness = clamp(dog.Happiness + 3)
 	bubble(state, "🍖")
 	notify(state.player, "Yum! " .. dogLabel(state) .. " loved that.")
+	finish(state)
 end
 
 local function giveWater(state, profile)
@@ -212,8 +329,13 @@ local function giveWater(state, profile)
 		notify(state.player, dogLabel(state) .. " isn't thirsty right now.")
 		return
 	end
+	if not begin(state) then
+		return
+	end
+	eatAt(state, state.room.waterSpot, state.room.waterBowl)
 	dog.Thirst = clamp(dog.Thirst + 40)
 	bubble(state, "💧")
+	finish(state)
 end
 
 local function giveTreat(state, profile)
@@ -222,27 +344,20 @@ local function giveTreat(state, profile)
 		notify(state.player, "No treats left! Buy some in the Shop.")
 		return
 	end
+	if not begin(state) then
+		return
+	end
 	profile.Treats -= 1
+	DogData.sync(state.player)
+	walkTo(state, state.room.front, 6)
+	faceCamera(state)
 	dog.Happiness = clamp(dog.Happiness + 20)
 	dog.Hunger = clamp(dog.Hunger + 5)
 	state.focused = true
 	bubble(state, "🦴")
+	wag(state)
 	notify(state.player, dogLabel(state) .. " is super focused. The next trick will work!")
-end
-
-local function pet(state)
-	local now = os.clock()
-	if state.lastPet and now - state.lastPet < 1.5 then
-		return
-	end
-	state.lastPet = now
-	local profile = DogData.get(state.player)
-	if not profile or not profile.Dog then
-		return
-	end
-	profile.Dog.Happiness = clamp(profile.Dog.Happiness + 6)
-	bubble(state, "❤️")
-	updateStats(state)
+	finish(state)
 end
 
 ---------------------------------------------------------------------------
@@ -258,9 +373,30 @@ local function findTrick(trickId)
 	return nil
 end
 
+local function playTrick(state, trickId)
+	if trickId == "Sit" or trickId == "LieDown" then
+		setPose(state, trickId, 0.3)
+		task.wait(1.8)
+		setPose(state, "Normal", 0.3)
+		task.wait(0.3)
+	elseif trickId == "Spin" then
+		state.humanoid.AutoRotate = false
+		for _ = 1, 24 do
+			state.root.CFrame *= CFrame.Angles(0, math.rad(15), 0)
+			task.wait(0.03)
+		end
+		state.humanoid.AutoRotate = true
+		faceCamera(state)
+		task.wait(0.2)
+	elseif trickId == "Jump" then
+		state.humanoid.Jump = true
+		task.wait(1.2)
+	end
+end
+
 local function practiceTrick(state, profile, trickId)
 	local trick = findTrick(trickId)
-	if not trick or state.busy then
+	if not trick then
 		return
 	end
 	local dog = profile.Dog
@@ -268,10 +404,13 @@ local function practiceTrick(state, profile, trickId)
 		notify(state.player, dogLabel(state) .. " is too hungry or thirsty to focus. Take care of it first!")
 		return
 	end
-
-	state.busy = true
-	state.humanoid:MoveTo(state.root.Position)
-	faceOwner(state)
+	if not begin(state) then
+		return
+	end
+	if flat(state.room.front - state.root.Position).Magnitude > 2.5 then
+		walkTo(state, state.room.front, 6)
+	end
+	faceCamera(state)
 	task.wait(0.4)
 
 	local progress = dog.Tricks[trickId] or 0
@@ -283,6 +422,7 @@ local function practiceTrick(state, profile, trickId)
 	if success then
 		playTrick(state, trickId)
 		dog.Happiness = clamp(dog.Happiness + 3)
+		wag(state)
 		if learned then
 			local now = os.clock()
 			if not state.lastTrickCoin or now - state.lastTrickCoin > 8 then
@@ -311,28 +451,23 @@ local function practiceTrick(state, profile, trickId)
 	end
 
 	DogData.sync(state.player)
-	updateStats(state)
-	state.busy = false
+	finish(state)
 end
 
 ---------------------------------------------------------------------------
--- Fetch
+-- Ball
 ---------------------------------------------------------------------------
 
-local function throwBall(state, profile, direction)
-	if state.busy or typeof(direction) ~= "Vector3" or direction.Magnitude < 0.1 then
+local function throwBall(state, profile)
+	if not begin(state) then
 		return
 	end
-	local char = state.player.Character
-	local head = char and char:FindFirstChild("Head")
-	if not head then
-		return
-	end
-	if flat(direction).Magnitude < 0.1 then
-		direction = head.CFrame.LookVector
-	end
-	direction = direction.Unit
-	state.busy = true
+	local room = state.room
+	local start = room.ballStart
+	local target = randomSpot(room)
+	target = Vector3.new(target.X, room.origin.Y + 0.5, math.min(target.Z, room.origin.Z - 2))
+	local flight = 1.0
+	local velocity = (target - start) / flight + Vector3.new(0, 0.5 * workspace.Gravity * flight, 0)
 
 	local ball = Instance.new("Part")
 	ball.Name = "Ball"
@@ -340,13 +475,13 @@ local function throwBall(state, profile, direction)
 	ball.Size = Vector3.new(1, 1, 1)
 	ball.Color = Color3.fromRGB(190, 230, 60)
 	ball.Material = Enum.Material.SmoothPlastic
-	ball.CFrame = CFrame.new(head.Position + direction * 2)
-	ball.Parent = workspace
+	ball.CFrame = CFrame.new(start)
+	ball.Parent = room.model
 	ball:SetNetworkOwner(nil)
-	ball.AssemblyLinearVelocity = flat(direction).Unit * 50 + Vector3.new(0, 25, 0)
-	task.wait(0.5)
+	ball.AssemblyLinearVelocity = velocity
+	bubble(state, "👀")
+	task.wait(0.6)
 
-	-- chase the ball
 	local caught = false
 	local started = os.clock()
 	while os.clock() - started < 10 and ball.Parent and state.model.Parent do
@@ -359,40 +494,67 @@ local function throwBall(state, profile, direction)
 	end
 
 	if caught and state.model.Parent then
-		local dogHead = state.model:FindFirstChild("Head")
+		local head = state.model:FindFirstChild("Head")
 		ball.CanCollide = false
 		ball.Massless = true
-		ball.CFrame = dogHead.CFrame * CFrame.new(0, -0.3 * state.scale, -0.9 * state.scale)
+		ball.CFrame = head.CFrame * CFrame.new(0, -0.3 * state.scale, -0.9 * state.scale)
 		local weld = Instance.new("WeldConstraint")
-		weld.Part0 = dogHead
+		weld.Part0 = head
 		weld.Part1 = ball
 		weld.Parent = ball
-
-		-- bring it back
-		started = os.clock()
-		while os.clock() - started < 15 and state.model.Parent do
-			local hrp = getHRP(state.player)
-			if not hrp then
-				break
-			end
-			state.humanoid:MoveTo(hrp.Position)
-			if flat(hrp.Position - state.root.Position).Magnitude < 6 then
-				break
-			end
-			task.wait(0.1)
-		end
-
+		walkTo(state, room.front, 10)
+		faceCamera(state)
+		wag(state)
 		profile.Dog.Happiness = clamp(profile.Dog.Happiness + 10)
 		DogData.addCoins(state.player, 3)
 		bubble(state, "🎾")
 		notify(state.player, "Good catch! +3 coins")
+		task.wait(0.4)
 	else
 		notify(state.player, dogLabel(state) .. " lost the ball.")
 	end
 
 	ball:Destroy()
-	updateStats(state)
-	state.busy = false
+	finish(state)
+end
+
+---------------------------------------------------------------------------
+-- Rooms and the player's body
+---------------------------------------------------------------------------
+
+local function assignRoom(player)
+	local slot = 0
+	while usedSlots[slot] do
+		slot += 1
+	end
+	usedSlots[slot] = true
+	local model, info = RoomBuilder.build(slot)
+	info.model = model
+	model.Parent = roomsFolder
+	rooms[player] = { model = model, info = info, slot = slot }
+	player:SetAttribute("RoomCamera", info.camera)
+	return rooms[player]
+end
+
+local function releaseRoom(player)
+	local room = rooms[player]
+	if room then
+		rooms[player] = nil
+		usedSlots[room.slot] = nil
+		room.model:Destroy()
+	end
+end
+
+-- The player doesn't walk: their body waits, frozen, behind the camera.
+local function placeCharacter(player, character)
+	local room = rooms[player]
+	local hrp = character:WaitForChild("HumanoidRootPart", 10)
+	if not room or not hrp then
+		return
+	end
+	task.wait()
+	character:PivotTo(CFrame.new(room.info.hidden))
+	hrp.Anchored = true
 end
 
 ---------------------------------------------------------------------------
@@ -409,7 +571,8 @@ end
 
 spawnDog = function(player)
 	local profile = DogData.get(player)
-	if not profile or not profile.Dog then
+	local room = rooms[player]
+	if not profile or not profile.Dog or not room then
 		return nil
 	end
 	despawnDog(player)
@@ -427,28 +590,32 @@ spawnDog = function(player)
 		welds = welds,
 		scale = info.scale,
 		headPivot = info.headPivot,
+		room = room.info,
+		pose = "Normal",
 		busy = false,
-		walked = 0,
+		petUntil = 0,
+		nextIdle = os.clock() + 2,
 	}
-
-	local hrp = getHRP(player)
-	local pos = hrp and hrp.Position + Vector3.new(3, 1, 3) or Vector3.new(0, 5, 20)
-	model:PivotTo(CFrame.new(pos))
-
-	-- Petting: the client turns this on only for the dog's owner.
-	local prompt = Instance.new("ProximityPrompt")
-	prompt.Name = "PetPrompt"
-	prompt.ActionText = "Pet"
-	prompt.ObjectText = profile.Dog.Breed
-	prompt.HoldDuration = 0
-	prompt.MaxActivationDistance = 8
-	prompt.RequiresLineOfSight = false
-	prompt.Enabled = false
-	prompt.Parent = model.Body
-	prompt.Triggered:Connect(function(who)
-		if who == player then
-			pet(state)
+	for _, entry in ipairs(welds) do
+		if entry.group == "Tail" then
+			state.tail = entry
 		end
+	end
+
+	local spot = room.info.front + Vector3.new(0, 1.5 * info.scale, 0)
+	model:PivotTo(CFrame.lookAt(spot, Vector3.new(room.info.camera.Position.X, spot.Y, room.info.camera.Position.Z)))
+
+	-- Petting: click and drag across the dog. Custom response = the dog isn't moved by the drag.
+	local drag = Instance.new("DragDetector")
+	drag.Name = "PetDetector"
+	drag.ResponseStyle = Enum.DragDetectorResponseStyle.Custom
+	drag.MaxActivationDistance = 40
+	drag.Parent = model
+	drag.DragStart:Connect(function(who)
+		onPet(state, who)
+	end)
+	drag.DragContinue:Connect(function(who)
+		onPet(state, who)
 	end)
 
 	model.Parent = dogsFolder
@@ -470,28 +637,6 @@ spawnDog = function(player)
 	return state
 end
 
--- Statues in the kennel you can adopt from
-local pedestals = workspace:WaitForChild("World"):WaitForChild("Kennel"):WaitForChild("Pedestals")
-for _, pedestal in ipairs(pedestals:GetChildren()) do
-	local breed = pedestal:GetAttribute("Breed")
-	if breed and Config.Breeds[breed] then
-		local model, _, info = DogBuilder.build(breed, { display = true })
-		local top = pedestal.Position.Y + pedestal.Size.Y / 2
-		local pos = Vector3.new(pedestal.Position.X, top + 1.45 * info.scale, pedestal.Position.Z)
-		model:PivotTo(CFrame.lookAt(pos, pos + Vector3.new(0, 0, 1)))
-		model.Name = "Display_" .. breed
-		local prompt = Instance.new("ProximityPrompt")
-		prompt.ActionText = "Adopt"
-		prompt.ObjectText = breed
-		prompt.HoldDuration = 0.3
-		prompt.MaxActivationDistance = 10
-		prompt.RequiresLineOfSight = false
-		prompt:SetAttribute("AdoptBreed", breed)
-		prompt.Parent = model.HumanoidRootPart
-		model.Parent = pedestal.Parent.Parent
-	end
-end
-
 ---------------------------------------------------------------------------
 -- Remotes
 ---------------------------------------------------------------------------
@@ -502,10 +647,10 @@ AdoptFn.OnServerInvoke = function(player, breed, name)
 		return false, "Still loading, try again in a second."
 	end
 	if profile.Dog then
-		return false, "You already have a dog!"
+		return false, "You already have a puppy!"
 	end
 	if typeof(breed) ~= "string" or not Config.Breeds[breed] then
-		return false, "That breed doesn't exist."
+		return false, "Pick a puppy first."
 	end
 	if typeof(name) ~= "string" then
 		return false, "Give your puppy a name."
@@ -555,7 +700,7 @@ BuyFn.OnServerInvoke = function(player, itemId)
 		return false, "You already own the " .. item.name .. "."
 	end
 	if not DogData.spend(player, item.price) then
-		return false, "Not enough coins. Walk, play fetch or do tricks to earn more!"
+		return false, "Not enough coins. Play ball or do tricks to earn more!"
 	end
 
 	if item.id == "Food" then
@@ -573,6 +718,15 @@ BuyFn.OnServerInvoke = function(player, itemId)
 	return true, "Bought " .. item.name .. "!"
 end
 
+local ACTIONS = {
+	Call = call,
+	Feed = feed,
+	Water = giveWater,
+	Treat = giveTreat,
+	Ball = throwBall,
+	Trick = practiceTrick,
+}
+
 ActionEvent.OnServerEvent:Connect(function(player, action, arg)
 	local now = os.clock()
 	if lastAction[player] and now - lastAction[player] < 0.3 then
@@ -582,32 +736,50 @@ ActionEvent.OnServerEvent:Connect(function(player, action, arg)
 
 	local state = active[player]
 	local profile = DogData.get(player)
-	if not state or not profile or not profile.Dog then
+	local handler = ACTIONS[action]
+	if not state or not profile or not profile.Dog or not handler then
 		return
 	end
-
-	if action == "Feed" then
-		feed(state, profile)
-	elseif action == "Water" then
-		giveWater(state, profile)
-	elseif action == "Treat" then
-		giveTreat(state, profile)
-	elseif action == "Trick" then
-		task.spawn(practiceTrick, state, profile, arg)
-		return
-	elseif action == "Throw" then
-		task.spawn(throwBall, state, profile, arg)
-		return
-	else
+	if state.busy then
+		notify(player, dogLabel(state) .. " is busy right now.")
 		return
 	end
-	DogData.sync(player)
-	updateStats(state)
+	task.spawn(handler, state, profile, arg)
 end)
 
 ---------------------------------------------------------------------------
--- Main loop: stats drop over time, the dog follows you, walking earns coins
+-- Main loop: stats drop over time and the dog does its own thing
 ---------------------------------------------------------------------------
+
+local function idle(state, dog)
+	local now = os.clock()
+	if state.busy or now < state.petUntil or now < state.nextIdle then
+		return
+	end
+	state.nextIdle = now + 4 + math.random() * 4
+	local roll = math.random()
+	local sad = moodOf(dog) == "😢"
+
+	if sad and roll < 0.5 then
+		setPose(state, "LieDown", 0.4)
+	elseif roll < 0.55 then
+		if state.pose ~= "Normal" then
+			setPose(state, "Normal", 0.2)
+		end
+		state.humanoid:MoveTo(randomSpot(state.room))
+	elseif roll < 0.75 then
+		state.humanoid:MoveTo(state.root.Position)
+		setPose(state, "Sit", 0.3)
+	elseif roll < 0.9 then
+		if state.pose ~= "Normal" then
+			setPose(state, "Normal", 0.2)
+		end
+		state.humanoid:MoveTo(state.room.front + Vector3.new(math.random(-3, 3), 0, 0))
+	else
+		state.humanoid:MoveTo(state.root.Position)
+		setPose(state, "LieDown", 0.4)
+	end
+end
 
 task.spawn(function()
 	while true do
@@ -619,33 +791,7 @@ task.spawn(function()
 				dog.Hunger = clamp(dog.Hunger - Config.Decay.Hunger * dt)
 				dog.Thirst = clamp(dog.Thirst - Config.Decay.Thirst * dt)
 				dog.Happiness = clamp(dog.Happiness - Config.Decay.Happiness * dt)
-
-				local hrp = getHRP(player)
-				if hrp then
-					local offset = flat(hrp.Position - state.root.Position)
-					local dist = offset.Magnitude
-					if not state.busy then
-						if dist > 80 then
-							state.model:PivotTo(CFrame.new(hrp.Position + Vector3.new(3, 1, 3)))
-						elseif dist > 7 then
-							state.humanoid:MoveTo(hrp.Position - offset.Unit * 4)
-						end
-					end
-
-					-- walking together earns coins
-					if state.lastOwnerPos then
-						local moved = flat(hrp.Position - state.lastOwnerPos).Magnitude
-						if moved < 10 and dist < 20 then
-							state.walked += moved
-						end
-					end
-					state.lastOwnerPos = hrp.Position
-					if state.walked >= Config.WalkDistancePerCoin then
-						state.walked -= Config.WalkDistancePerCoin
-						dog.Happiness = clamp(dog.Happiness + 1)
-						DogData.addCoins(player, 1)
-					end
-				end
+				idle(state, dog)
 				updateStats(state)
 			end
 		end
@@ -656,28 +802,16 @@ end)
 -- Players joining and leaving
 ---------------------------------------------------------------------------
 
-local function onCharacter(player, character)
-	local hrp = character:WaitForChild("HumanoidRootPart", 10)
-	if not hrp then
-		return
-	end
-	task.wait(0.5)
-	local state = active[player]
-	if state and state.model.Parent then
-		state.model:PivotTo(CFrame.new(hrp.Position + Vector3.new(3, 1, 3)))
-	else
-		spawnDog(player)
-	end
-end
-
 local function onPlayerAdded(player)
+	assignRoom(player)
 	player.CharacterAdded:Connect(function(character)
-		onCharacter(player, character)
+		placeCharacter(player, character)
 	end)
-	DogData.load(player)
 	if player.Character then
-		task.spawn(onCharacter, player, player.Character)
+		task.spawn(placeCharacter, player, player.Character)
 	end
+	DogData.load(player)
+	spawnDog(player)
 end
 
 Players.PlayerAdded:Connect(onPlayerAdded)
@@ -688,6 +822,7 @@ end
 Players.PlayerRemoving:Connect(function(player)
 	despawnDog(player)
 	DogData.release(player)
+	releaseRoom(player)
 	lastAction[player] = nil
 	lastNameSubmit[player] = nil
 end)
