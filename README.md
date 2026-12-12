@@ -1,4 +1,4 @@
-# Puppy game
+# robdogs
 
 A cozy Roblox pet game: adopt a block puppy, keep it fed and happy, teach it tricks and play fetch to earn coins.
 
