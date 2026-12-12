@@ -23,5 +23,5 @@ The world (yard, kennel, trail) lives in the Roblox place itself, not in this re
 ## Branches
 
 - `main` is the version players get.
-- New work goes on a branch named after its owner: `nadush/<idea>` or `partner/<idea>`.
+- New work goes on a branch named after its owner: `lor/<idea>` or `rach/<idea>`.
 - A branch merges into `main` after it passes the playtest checklist in the version tracker.
