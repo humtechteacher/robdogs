@@ -1,4 +1,4 @@
--- DogBuilder (ModuleScript)
+-- DogBuilder (ModuleScript in ReplicatedStorage)
 -- Builds a block dog out of parts. Every part is welded to an invisible
 -- HumanoidRootPart with a Weld, so tricks can animate the dog by tweening
 -- each weld's C0.
@@ -33,7 +33,7 @@ function DogBuilder.build(breedName, options)
 
 	local welds = {}
 
-	-- size/pos are for a scale-1 dog; group is "Body", "Head" or "Leg"
+	-- size/pos are for a scale-1 dog; group is "Body", "Head", "Leg" or "Tail"
 	local function add(name, size, pos, color, group, rotation)
 		local p = Instance.new("Part")
 		p.Name = name
@@ -77,7 +77,7 @@ function DogBuilder.build(breedName, options)
 		end
 	end
 
-	add("Tail", Vector3.new(0.25, 0.25, 0.9), Vector3.new(0, 0.6, 1.55), b.body, "Body", CFrame.Angles(math.rad(-35), 0, 0))
+	add("Tail", Vector3.new(0.25, 0.25, 0.9), Vector3.new(0, 0.6, 1.55), b.body, "Tail", CFrame.Angles(math.rad(-35), 0, 0))
 
 	if b.spots then
 		local spots = { Vector3.new(0.35, 0.61, -0.5), Vector3.new(-0.4, 0.61, 0.4), Vector3.new(0.2, 0.61, 0.9), Vector3.new(-0.2, 0.61, -0.9) }

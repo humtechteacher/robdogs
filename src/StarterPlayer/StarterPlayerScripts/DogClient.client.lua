@@ -1,13 +1,15 @@
 -- DogClient (LocalScript in StarterPlayerScripts)
--- Builds the on-screen UI: your dog's stat bars, the action buttons,
--- the tricks menu, the shop and the adopt dialog.
+-- First-person core: a fixed camera looking into your puppy's room, the
+-- "Choose your puppy" screen, stat bars, the button bar, tricks and the shop.
+-- Petting needs no code here: the dog has a DragDetector the server listens to.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local ProximityPromptService = game:GetService("ProximityPromptService")
+local RunService = game:GetService("RunService")
 
 local player = Players.LocalPlayer
 local Config = require(ReplicatedStorage:WaitForChild("DogConfig"))
+local DogBuilder = require(ReplicatedStorage:WaitForChild("DogBuilder"))
 local remotes = ReplicatedStorage:WaitForChild("DogRemotes")
 local AdoptFn = remotes:WaitForChild("Adopt")
 local BuyFn = remotes:WaitForChild("Buy")
@@ -16,7 +18,49 @@ local NotifyEvent = remotes:WaitForChild("Notify")
 
 local CREAM = Color3.fromRGB(255, 249, 238)
 local BROWN = Color3.fromRGB(92, 64, 51)
+local ORANGE = Color3.fromRGB(255, 165, 79)
 local FONT = Enum.Font.FredokaOne
+
+---------------------------------------------------------------------------
+-- Camera: fixed, looking into the room. Your own body is hidden.
+---------------------------------------------------------------------------
+
+local camera = workspace.CurrentCamera
+
+local function applyCamera()
+	local cf = player:GetAttribute("RoomCamera")
+	if typeof(cf) ~= "CFrame" then
+		return
+	end
+	camera = workspace.CurrentCamera
+	camera.CameraType = Enum.CameraType.Scriptable
+	camera.CFrame = cf
+	camera.FieldOfView = 60
+end
+
+local function hide(part)
+	if part:IsA("BasePart") then
+		part.LocalTransparencyModifier = 1
+	end
+end
+
+local function hideCharacter(character)
+	for _, d in ipairs(character:GetDescendants()) do
+		hide(d)
+	end
+	character.DescendantAdded:Connect(hide)
+end
+
+player:GetAttributeChangedSignal("RoomCamera"):Connect(applyCamera)
+player.CharacterAdded:Connect(function(character)
+	hideCharacter(character)
+	task.wait(0.2)
+	applyCamera()
+end)
+if player.Character then
+	hideCharacter(player.Character)
+end
+applyCamera()
 
 ---------------------------------------------------------------------------
 -- UI helpers
@@ -35,8 +79,8 @@ local function round(inst, radius)
 	new("UICorner", { CornerRadius = UDim.new(0, radius or 12) }, inst)
 end
 
-local function outline(inst)
-	new("UIStroke", { Color = BROWN, Thickness = 2, Transparency = 0.6, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, inst)
+local function outline(inst, color, thickness)
+	return new("UIStroke", { Color = color or BROWN, Thickness = thickness or 2, Transparency = color and 0 or 0.6, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, inst)
 end
 
 local function label(parent, props)
@@ -49,7 +93,7 @@ end
 
 local function button(parent, text, color, size)
 	local b = new("TextButton", {
-		Size = size or UDim2.fromOffset(100, 56),
+		Size = size or UDim2.fromOffset(96, 56),
 		BackgroundColor3 = color,
 		Text = text,
 		Font = FONT,
@@ -82,7 +126,7 @@ local toastLabel = new("TextLabel", {
 	TextColor3 = Color3.new(1, 1, 1),
 	Text = "",
 	Visible = false,
-	ZIndex = 10,
+	ZIndex = 30,
 }, gui)
 new("UIPadding", { PaddingLeft = UDim.new(0, 16), PaddingRight = UDim.new(0, 16) }, toastLabel)
 round(toastLabel, 12)
@@ -127,35 +171,40 @@ makeBar("Hunger", "🍖 Hunger", Color3.fromRGB(255, 150, 60), 38)
 makeBar("Thirst", "💧 Thirst", Color3.fromRGB(80, 160, 255), 68)
 makeBar("Happiness", "❤️ Happy", Color3.fromRGB(255, 105, 150), 98)
 
-local hint = label(gui, {
-	AnchorPoint = Vector2.new(0.5, 1),
-	Position = UDim2.new(0.5, 0, 1, -20),
-	Size = UDim2.fromOffset(440, 46),
-	BackgroundTransparency = 0,
-	BackgroundColor3 = CREAM,
-	TextSize = 20,
-	TextXAlignment = Enum.TextXAlignment.Center,
-	Text = "🐶 Visit the kennel to adopt a puppy!",
-})
-round(hint, 12)
-outline(hint)
+local coinCard = new("Frame", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 12), Size = UDim2.fromOffset(150, 44), BackgroundColor3 = CREAM, Visible = false }, gui)
+round(coinCard, 14)
+outline(coinCard)
+local coinLabel = label(coinCard, { Size = UDim2.fromScale(1, 1), TextSize = 22, TextXAlignment = Enum.TextXAlignment.Center, Text = "" })
 
 ---------------------------------------------------------------------------
--- Action bar
+-- Button bar
 ---------------------------------------------------------------------------
 
-local bar = new("Frame", { AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -16), Size = UDim2.fromOffset(6 * 100 + 5 * 8, 56), BackgroundTransparency = 1, Visible = false }, gui)
+local bar = new("Frame", { AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -16), Size = UDim2.fromOffset(7 * 96 + 6 * 8, 56), BackgroundTransparency = 1, Visible = false }, gui)
 new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, bar)
 
+local callBtn = button(bar, "📣 Call", Color3.fromRGB(240, 110, 110))
 local feedBtn = button(bar, "Feed", Color3.fromRGB(240, 140, 60))
 local waterBtn = button(bar, "💧 Water", Color3.fromRGB(70, 150, 240))
 local treatBtn = button(bar, "Treat", Color3.fromRGB(200, 120, 200))
-local fetchBtn = button(bar, "🎾 Fetch", Color3.fromRGB(120, 190, 70))
+local ballBtn = button(bar, "🎾 Ball", Color3.fromRGB(120, 190, 70))
 local tricksBtn = button(bar, "⭐ Tricks", Color3.fromRGB(150, 110, 230))
 local shopBtn = button(bar, "🛒 Shop", Color3.fromRGB(80, 180, 150))
-for i, b in ipairs({ feedBtn, waterBtn, treatBtn, fetchBtn, tricksBtn, shopBtn }) do
+for i, b in ipairs({ callBtn, feedBtn, waterBtn, treatBtn, ballBtn, tricksBtn, shopBtn }) do
 	b.LayoutOrder = i
 end
+
+local petHint = label(gui, {
+	AnchorPoint = Vector2.new(0.5, 1),
+	Position = UDim2.new(0.5, 0, 1, -80),
+	Size = UDim2.fromOffset(360, 26),
+	TextSize = 16,
+	TextXAlignment = Enum.TextXAlignment.Center,
+	TextColor3 = Color3.new(1, 1, 1),
+	TextStrokeTransparency = 0.4,
+	Text = "Click and drag across your puppy to pet it",
+	Visible = false,
+})
 
 ---------------------------------------------------------------------------
 -- Tricks menu
@@ -167,6 +216,7 @@ local trickPanel = new("Frame", {
 	Size = UDim2.fromOffset(#Config.Tricks * 120 + (#Config.Tricks - 1) * 8 + 16, 64),
 	BackgroundColor3 = CREAM,
 	Visible = false,
+	ZIndex = 5,
 }, gui)
 round(trickPanel, 14)
 outline(trickPanel)
@@ -210,7 +260,7 @@ for i, item in ipairs(Config.Shop) do
 	round(row, 10)
 	label(row, { Position = UDim2.fromOffset(10, 4), Size = UDim2.new(1, -124, 0, 26), TextSize = 20, Text = item.name })
 	label(row, { Position = UDim2.fromOffset(10, 28), Size = UDim2.new(1, -124, 0, 22), TextSize = 14, Font = Enum.Font.Gotham, Text = item.desc, TextTruncate = Enum.TextTruncate.AtEnd })
-	local buy = button(row, "🪙 " .. item.price, Color3.fromRGB(90, 190, 110), UDim2.fromOffset(100, 40))
+	local buy = button(row, item.price .. " coins", Color3.fromRGB(90, 190, 110), UDim2.fromOffset(100, 40))
 	buy.Position = UDim2.new(1, -108, 0, 8)
 	buy.MouseButton1Click:Connect(function()
 		local _, message = BuyFn:InvokeServer(item.id)
@@ -219,78 +269,86 @@ for i, item in ipairs(Config.Shop) do
 end
 
 ---------------------------------------------------------------------------
--- Adopt dialog
+-- "Choose your puppy" screen
 ---------------------------------------------------------------------------
 
-local adopt = new("Frame", {
-	AnchorPoint = Vector2.new(0.5, 0.5),
-	Position = UDim2.fromScale(0.5, 0.5),
-	Size = UDim2.fromOffset(340, 190),
-	BackgroundColor3 = CREAM,
-	Visible = false,
-	ZIndex = 5,
-}, gui)
-round(adopt, 16)
-outline(adopt)
-local adoptTitle = label(adopt, { Position = UDim2.fromOffset(16, 10), Size = UDim2.new(1, -32, 0, 36), TextSize = 26, Text = "Adopt" })
+local adopt = new("Frame", { Position = UDim2.fromOffset(0, -60), Size = UDim2.new(1, 0, 1, 60), BackgroundColor3 = CREAM, Visible = false, ZIndex = 20 }, gui)
+label(adopt, { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0.08, 0), Size = UDim2.fromOffset(600, 50), TextSize = 40, TextXAlignment = Enum.TextXAlignment.Center, Text = "Choose your puppy", ZIndex = 21 })
+
+local cardRow = new("Frame", { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0.08, 70), Size = UDim2.fromOffset(4 * 170 + 3 * 16, 220), BackgroundTransparency = 1, ZIndex = 21 }, adopt)
+new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 16), SortOrder = Enum.SortOrder.LayoutOrder }, cardRow)
+
+local selectedBreed = Config.BreedOrder[1]
+local breedCards = {}
+local previews = {}
+
+for i, breed in ipairs(Config.BreedOrder) do
+	local c = new("TextButton", { Size = UDim2.fromOffset(170, 220), BackgroundColor3 = Color3.new(1, 1, 1), Text = "", AutoButtonColor = true, LayoutOrder = i, ZIndex = 22 }, cardRow)
+	round(c, 16)
+	local stroke = outline(c)
+	local vf = new("ViewportFrame", { Position = UDim2.fromOffset(10, 10), Size = UDim2.fromOffset(150, 160), BackgroundColor3 = Color3.fromRGB(250, 238, 220), Ambient = Color3.fromRGB(200, 200, 200), LightColor = Color3.new(1, 1, 1), ZIndex = 23 }, c)
+	round(vf, 12)
+	local model, _, info = DogBuilder.build(breed, { display = true })
+	model:PivotTo(CFrame.new())
+	model.Parent = vf
+	local cam = Instance.new("Camera")
+	cam.FieldOfView = 40
+	cam.CFrame = CFrame.lookAt(Vector3.new(3.2, 2.2, -5.2) * info.scale, Vector3.new(0, 0.2, -0.5) * info.scale)
+	cam.Parent = vf
+	vf.CurrentCamera = cam
+	table.insert(previews, model)
+	label(c, { Position = UDim2.fromOffset(0, 176), Size = UDim2.new(1, 0, 0, 34), TextSize = 24, TextXAlignment = Enum.TextXAlignment.Center, Text = breed, ZIndex = 23 })
+	breedCards[breed] = stroke
+	c.MouseButton1Click:Connect(function()
+		selectedBreed = breed
+	end)
+end
+
 local nameBox = new("TextBox", {
-	Position = UDim2.fromOffset(16, 56),
-	Size = UDim2.new(1, -32, 0, 40),
+	AnchorPoint = Vector2.new(0.5, 0),
+	Position = UDim2.new(0.5, 0, 0.08, 310),
+	Size = UDim2.fromOffset(340, 46),
 	BackgroundColor3 = Color3.new(1, 1, 1),
 	Font = FONT,
-	TextSize = 20,
+	TextSize = 22,
 	TextColor3 = BROWN,
 	PlaceholderText = "Name your puppy",
 	Text = "",
 	ClearTextOnFocus = false,
+	ZIndex = 22,
 }, adopt)
-round(nameBox, 10)
+round(nameBox, 12)
 outline(nameBox)
-local adoptError = label(adopt, { Position = UDim2.fromOffset(16, 100), Size = UDim2.new(1, -32, 0, 22), TextSize = 14, Font = Enum.Font.Gotham, TextColor3 = Color3.fromRGB(200, 60, 60), TextWrapped = true })
-local adoptBtn = button(adopt, "Adopt!", Color3.fromRGB(90, 190, 110), UDim2.fromOffset(140, 44))
-adoptBtn.Position = UDim2.fromOffset(16, 130)
-local cancelBtn = button(adopt, "Cancel", Color3.fromRGB(170, 160, 150), UDim2.fromOffset(140, 44))
-cancelBtn.Position = UDim2.new(1, -156, 0, 130)
-
-local adoptingBreed = nil
-local function openAdopt(breed)
-	if player:GetAttribute("HasDog") then
-		toast("You already have a dog!")
-		return
-	end
-	adoptingBreed = breed
-	adoptTitle.Text = "Adopt a " .. breed
-	adoptError.Text = ""
-	nameBox.Text = ""
-	adopt.Visible = true
-	nameBox:CaptureFocus()
-end
+local adoptError = label(adopt, { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0.08, 362), Size = UDim2.fromOffset(500, 22), TextSize = 16, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Center, TextColor3 = Color3.fromRGB(200, 60, 60), Text = "", ZIndex = 22 })
+local adoptBtn = button(adopt, "Adopt!", Color3.fromRGB(90, 190, 110), UDim2.fromOffset(200, 54))
+adoptBtn.AnchorPoint = Vector2.new(0.5, 0)
+adoptBtn.Position = UDim2.new(0.5, 0, 0.08, 392)
+adoptBtn.ZIndex = 22
 
 adoptBtn.MouseButton1Click:Connect(function()
-	if not adoptingBreed then
-		return
-	end
 	adoptBtn.Text = "..."
-	local ok, message = AdoptFn:InvokeServer(adoptingBreed, nameBox.Text)
+	local ok, message = AdoptFn:InvokeServer(selectedBreed, nameBox.Text)
 	adoptBtn.Text = "Adopt!"
 	if ok then
-		adopt.Visible = false
-		adoptingBreed = nil
 		toast(message)
 	else
 		adoptError.Text = message or "Something went wrong."
 	end
 end)
 
-cancelBtn.MouseButton1Click:Connect(function()
-	adopt.Visible = false
-	adoptingBreed = nil
-end)
-
-ProximityPromptService.PromptTriggered:Connect(function(prompt)
-	local breed = prompt:GetAttribute("AdoptBreed")
-	if breed then
-		openAdopt(breed)
+-- spin the previews while the screen is open
+RunService.RenderStepped:Connect(function()
+	if adopt.Visible then
+		local angle = os.clock() * 0.8
+		for _, model in ipairs(previews) do
+			model:PivotTo(CFrame.Angles(0, angle, 0))
+		end
+		for breed, stroke in pairs(breedCards) do
+			local chosen = breed == selectedBreed
+			stroke.Color = chosen and ORANGE or BROWN
+			stroke.Thickness = chosen and 5 or 2
+			stroke.Transparency = chosen and 0 or 0.6
+		end
 	end
 end)
 
@@ -298,6 +356,9 @@ end)
 -- Buttons
 ---------------------------------------------------------------------------
 
+callBtn.MouseButton1Click:Connect(function()
+	ActionEvent:FireServer("Call")
+end)
 feedBtn.MouseButton1Click:Connect(function()
 	ActionEvent:FireServer("Feed")
 end)
@@ -307,8 +368,8 @@ end)
 treatBtn.MouseButton1Click:Connect(function()
 	ActionEvent:FireServer("Treat")
 end)
-fetchBtn.MouseButton1Click:Connect(function()
-	ActionEvent:FireServer("Throw", workspace.CurrentCamera.CFrame.LookVector)
+ballBtn.MouseButton1Click:Connect(function()
+	ActionEvent:FireServer("Ball")
 end)
 tricksBtn.MouseButton1Click:Connect(function()
 	trickPanel.Visible = not trickPanel.Visible
@@ -329,28 +390,30 @@ local function myDog()
 end
 
 while true do
+	if workspace.CurrentCamera.CameraType ~= Enum.CameraType.Scriptable then
+		applyCamera()
+	end
+
+	local loaded = player:FindFirstChild("leaderstats") ~= nil
 	local dog = myDog()
 	local hasDog = dog ~= nil
+	adopt.Visible = loaded and not hasDog and not player:GetAttribute("HasDog")
 	card.Visible = hasDog
 	bar.Visible = hasDog
-	hint.Visible = not hasDog and not adopt.Visible
+	coinCard.Visible = hasDog
+	petHint.Visible = hasDog and not trickPanel.Visible
 	if not hasDog then
 		trickPanel.Visible = false
 	end
 
 	if dog then
 		local name = dog:GetAttribute("DogName") or ""
-		local breed = dog:GetAttribute("Breed") or "Dog"
+		local breed = dog:GetAttribute("Breed") or "Puppy"
 		local title = name ~= "" and (name .. " the " .. breed) or breed
 		cardTitle.Text = title .. "  " .. (dog:GetAttribute("Mood") or "")
 		for stat, fill in pairs(bars) do
 			local value = dog:GetAttribute(stat) or 0
 			fill.Size = UDim2.fromScale(math.clamp(value / 100, 0, 1), 1)
-		end
-		-- only the owner can pet their dog
-		local prompt = dog:FindFirstChild("PetPrompt", true)
-		if prompt and not prompt.Enabled then
-			prompt.Enabled = true
 		end
 	end
 
@@ -366,7 +429,9 @@ while true do
 	end
 	local leaderstats = player:FindFirstChild("leaderstats")
 	local coins = leaderstats and leaderstats:FindFirstChild("Coins")
-	coinsLabel.Text = "🪙 You have " .. (coins and coins.Value or 0) .. " coins"
+	local coinCount = coins and coins.Value or 0
+	coinLabel.Text = "Coins: " .. coinCount
+	coinsLabel.Text = "You have " .. coinCount .. " coins"
 
 	task.wait(0.2)
 end
